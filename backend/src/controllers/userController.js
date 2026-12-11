@@ -1,12 +1,42 @@
 import User from "../models/User.js";
 import mongoose from "mongoose";
 import { onlineUsers } from "../socket.js";
+import { discardUpload } from "../utils/discardUpload.js";
+
+// -> { skip: true } nothing sent, { error } invalid, { value } a usable username
+const readUsername = (raw) => {
+  if (!raw) return { skip: true };
+  if (typeof raw !== "string") return { error: "Username must be text" };
+  const value = raw.trim();
+  if (value.length < 3 || value.length > 20) {
+    return { error: "Username must be between 3 and 20 characters" };
+  }
+  return { value };
+};
+
+const saveFailed = (res, err, fallbackMessage) => {
+  if (err?.code === 11000) {
+    return res.status(409).json({ message: "Username already taken" });
+  }
+  if (err?.name === "ValidationError") {
+    return res.status(400).json({ message: Object.values(err.errors)[0]?.message ?? "Invalid input" });
+  }
+  console.error(fallbackMessage, err);
+  return res.status(500).json({ message: fallbackMessage });
+};
 
 export const uploadAvatar = async (req, res) => {
   try {
-    const user = await User.findById(req.user.userId).select("-passwordHash"); // **
+    const username = readUsername(req.body?.username);
+    if (username.error) {
+      await discardUpload(req.file);
+      return res.status(400).json({ message: username.error });
+    }
+
+    const user = await User.findById(req.user.userId);
 
     if (!user) {
+      await discardUpload(req.file);
       return res.status(404).json({
         message: "User not found",
       });
@@ -16,38 +46,24 @@ export const uploadAvatar = async (req, res) => {
       user.avatar = `/uploads/avatars/${req.file.filename}`;
     }
 
-    // *
-    if (req.body.username) {
-      user.username = req.body.username;
+    if (username.value) {
+      user.username = username.value;
     }
 
     await user.save();
 
-    // *
-    res.json(user)
-    // res.json({
-    //   message: "avatar uploaded successfully",
-    //   avatar: user.avatar,
-    // });
-    
+    // passwordHash / refreshTokenHash are stripped by the User model's toJSON
+    res.json(user);
   } catch (err) {
-    res.status(500).json({
-      message: "Upload failed",
-    });
+    await discardUpload(req.file);
+    saveFailed(res, err, "Upload failed");
   }
 };
 
 // get my profile
 export const getMyProfile = async (req, res) => {
-  // console.log("In control", req.user.userId);
-
   try {
-    // console.log("Inside", req.user.userId);
-    const profile = await User.findById(req.user.userId).select(
-      "-passwordHash",
-    );
-    // **
-    // console.log("Profile In COntro", profile.email);
+    const profile = await User.findById(req.user.userId);
     if (!profile) {
       return res.status(404).json({ message: "profile not found" });
     }
@@ -58,19 +74,15 @@ export const getMyProfile = async (req, res) => {
   }
 };
 
-// get all online users // *
+// get all online users
 export const getOnlineUsers = async (req, res) => {
   try {
     const ids = Array.from(onlineUsers.keys());
-
-    // console.log("ONLINE IDS:", ids);
 
     // SAFE conversion
     const objectIds = ids
       .filter((id) => mongoose.Types.ObjectId.isValid(id))
       .map((id) => new mongoose.Types.ObjectId(id));
-
-    // console.log("OBJECT IDS:", objectIds);
 
     if (objectIds.length === 0) {
       return res.json([]);
@@ -81,34 +93,35 @@ export const getOnlineUsers = async (req, res) => {
       "username avatar",
     );
 
-    // console.log("USERS FOUND:", users);
-
     return res.json(users);
   } catch (err) {
-    console.error("🔥 REAL ERROR:", err); // VERY IMPORTANT
-    return res.status(500).json({ error: err.message });
+    console.error("getOnlineUsers failed:", err);
+    return res.status(500).json({ message: "Server error" });
   }
 };
-
-
 
 // update username
 export const updateProfile = async (req, res) => {
   try {
+    const username = readUsername(req.body?.username);
+    if (username.error) {
+      return res.status(400).json({ message: username.error });
+    }
+
     const user = await User.findById(req.user.userId);
 
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    if (req.body.username) {
-      user.username = req.body.username;
+    if (username.value) {
+      user.username = username.value;
     }
 
     await user.save();
 
     res.json(user);
   } catch (err) {
-    res.status(500).json({ message: "Update failed" });
+    saveFailed(res, err, "Update failed");
   }
 };

@@ -32,7 +32,10 @@ function Signup() {
       setEmail("");
       setPassword("");
     } catch (error) {
-      setError("Signup failed. Email may already exist.");
+      setError(
+        error.response?.data?.message ||
+          "Signup failed. Email may already exist.",
+      );
     } finally {
       setLoading(false);
     }

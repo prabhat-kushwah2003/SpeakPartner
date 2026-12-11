@@ -1,73 +1,102 @@
 import { Video, Phone } from "lucide-react";
-import { useEffect, useState, useRef } from "react";
-import { useNavigate } from "react-router-dom";
-import socket from "../socket";
+import { useCallback, useEffect, useState, useRef } from "react";
+import socket from "../socket.js";
+import { EVENTS } from "../socketEvents.js";
+
+const SEARCH_TIMEOUT_MS = 15000; // how long to look for a partner before giving up
+
+const NOTICES = {
+  noPartner: { title: "No partner available right now.", detail: "Please try again in a moment." },
+  inCall: { title: "You're already in a call.", detail: "Finish that call before looking for a new partner." },
+  offline: { title: "Not connected to the server yet.", detail: "Please try again in a moment." },
+  error: { title: "Something went wrong.", detail: "Please try again in a moment." },
+};
 
 function Dashboard() {
-  const navigate = useNavigate();
   const [searching, setSearching] = useState(false);
-  const [noPartnerMessage, setNoPartnerMessage] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const searchingRef = useRef(false); // same as `searching`, readable from socket listeners
   const searchTimeoutRef = useRef(null);
 
-  const handleConnect = () => {
-    setSearching(true);
-    setNoPartnerMessage(false);
-    socket.emit("find-match");
+  const clearSearchTimer = useCallback(() => {
+    clearTimeout(searchTimeoutRef.current);
+    searchTimeoutRef.current = null;
+  }, []);
 
-    // Set timeout for "no partner available" message
-    searchTimeoutRef.current = setTimeout(() => {
-      setNoPartnerMessage(true);
+  // leave the "searching" state on this page (the server side is handled by the callers)
+  const endSearch = useCallback(
+    (nextNotice = null) => {
+      clearSearchTimer();
+      searchingRef.current = false;
       setSearching(false);
-    }, 15000); // 15 seconds timeout
+      setNotice(nextNotice);
+    },
+    [clearSearchTimer],
+  );
+
+  const handleConnect = () => {
+    if (searchingRef.current) return;
+
+    if (!socket.connected) {
+      setNotice(NOTICES.offline);
+      return;
+    }
+
+    searchingRef.current = true;
+    setSearching(true);
+    setNotice(null);
+
+    // The server answers { ok, status: "waiting" | "matched" } or { ok: false, error }.
+    // The match itself arrives as a "match-found" event (MatchListener opens the call page).
+    socket.emit(EVENTS.FIND_MATCH, (reply) => {
+      if (reply?.ok === false) {
+        endSearch(reply.error === "ALREADY_IN_CALL" ? NOTICES.inCall : NOTICES.error);
+      }
+    });
+
+    // Set timeout for "no partner available" message - and really leave the queue on the server
+    searchTimeoutRef.current = setTimeout(() => {
+      socket.emit(EVENTS.CANCEL_MATCH);
+      endSearch(NOTICES.noPartner);
+    }, SEARCH_TIMEOUT_MS);
   };
 
   const cancelSearch = () => {
-    setSearching(false);
-    setNoPartnerMessage(false);
-    if (searchTimeoutRef.current) {
-      clearTimeout(searchTimeoutRef.current);
-    }
-    // Note: Backend doesn't have cancel-search event, but removing from queue on disconnect
-    // User can just click search again
+    socket.emit(EVENTS.CANCEL_MATCH); // leave the queue on the server (before, only the screen changed)
+    endSearch();
   };
 
   useEffect(() => {
-    socket.on("connect", () => {
-      console.log("✅ Socket connected:", socket.id);
-    });
+    // matched: the call page opens, so this page is done searching (nothing to cancel on unmount)
+    const onMatchFound = () => {
+      clearSearchTimer();
+      searchingRef.current = false;
+    };
+    // the server stopped our search (another tab replaced it, or it timed out there)
+    const onMatchCancelled = ({ reason } = {}) => {
+      if (searchingRef.current) endSearch(reason === "timeout" ? NOTICES.noPartner : null);
+    };
+    // the connection dropped and came back while searching: the server forgot the search, so ask again
+    const onReconnect = () => {
+      if (searchingRef.current) socket.emit(EVENTS.FIND_MATCH);
+    };
 
-    socket.on("match-found", (data) => {
-      console.log("Matched:", data);
-
-      // Clear timeout since match was found
-      if (searchTimeoutRef.current) {
-        clearTimeout(searchTimeoutRef.current);
-      }
-
-      setSearching(false);
-      setNoPartnerMessage(false);
-
-      navigate("/call", {
-        state: {
-          sessionId: data.sessionId,
-          partnerId: data.partnerId,
-        },
-      });
-    });
-
-    socket.on("waiting", () => {
-      console.log("Waiting for partner");
-    });
+    socket.on(EVENTS.MATCH_FOUND, onMatchFound);
+    socket.on(EVENTS.MATCH_CANCELLED, onMatchCancelled);
+    socket.on("connect", onReconnect);
 
     return () => {
-      socket.off("connect");
-      socket.off("match-found");
-      socket.off("waiting");
-      if (searchTimeoutRef.current) {
-        clearTimeout(searchTimeoutRef.current);
+      socket.off(EVENTS.MATCH_FOUND, onMatchFound);
+      socket.off(EVENTS.MATCH_CANCELLED, onMatchCancelled);
+      socket.off("connect", onReconnect);
+      clearSearchTimer();
+      // leaving this page while still searching must not leave a ghost in the server queue
+      if (searchingRef.current) {
+        searchingRef.current = false;
+        socket.emit(EVENTS.CANCEL_MATCH);
       }
     };
-  }, []);
+  }, [clearSearchTimer, endSearch]);
 
   return (
     <div className="p-6">
@@ -98,10 +127,10 @@ function Dashboard() {
         </p>
 
         {/* No Partner Message */}
-        {noPartnerMessage && (
+        {notice && (
           <div className="bg-yellow-50 border border-yellow-200 text-yellow-800 px-4 py-3 rounded-xl mb-4 max-w-md mx-auto">
-            <p className="font-medium">No partner available right now.</p>
-            <p className="text-sm">Please try again in a moment.</p>
+            <p className="font-medium">{notice.title}</p>
+            <p className="text-sm">{notice.detail}</p>
           </div>
         )}
 

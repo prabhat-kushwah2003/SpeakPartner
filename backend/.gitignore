@@ -1,2 +1,7 @@
 node_modules
 .env
+.env.local
+
+# Uploaded ID-verification documents are private personal data: never commit them.
+# (This does not remove files that are already tracked - see docs/DEPLOYMENT.md, "Security checklist".)
+uploads/ids/

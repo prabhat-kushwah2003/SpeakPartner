@@ -16,7 +16,7 @@ function getDailyTimeData() {
     if (stored && stored.date === today) {
       return stored;
     }
-  } catch (e) {
+  } catch {
     // corrupted data — reset
   }
   // Either no data, different date, or corrupted — start fresh
@@ -34,9 +34,6 @@ const Sidebar = () => {
   // Increment timer every 60 seconds while authenticated
   useEffect(() => {
     if (!isAuthenticated) return;
-
-    // Sync display with stored value on mount
-    setMinutes(getDailyTimeData().minutes);
 
     const intervalId = setInterval(() => {
       const data = getDailyTimeData();

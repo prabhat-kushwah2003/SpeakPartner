@@ -8,10 +8,12 @@ import ProtectedRoute from "./auth/ProtectedRoute.jsx";
 import AppLayout from "./layouts/AppLayout.jsx";
 import FindLearners from "./pages/FindLearners.jsx";
 import CallPage from "./pages/CallPage.jsx";
+import MatchListener from "./components/MatchListener.jsx";
 
 function App() {
   return (
     <BrowserRouter>
+      <MatchListener />
       <Routes>
         {/* // public Routes */}
         <Route path="/" element={<Login />} />

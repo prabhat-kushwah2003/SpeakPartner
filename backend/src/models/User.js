@@ -46,5 +46,15 @@ const userSchema = new mongoose.Schema(
   },
 );
 
+// Never send the password hash or the refresh-token hash to a client, whichever endpoint
+// happens to serialise a user document (res.json(user) used to leak both).
+userSchema.set("toJSON", {
+  transform: (doc, ret) => {
+    delete ret.passwordHash;
+    delete ret.refreshTokenHash;
+    return ret;
+  },
+});
+
 const User = mongoose.model("User", userSchema);
 export default User;

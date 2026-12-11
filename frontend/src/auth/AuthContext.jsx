@@ -13,21 +13,6 @@ export const AuthProvider = ({ children }) => {
 
   const [user, setUser] = useState(null);
 
-  // fetch current user
-  const fetchUser = async () => {
-    try {
-      const res = await api.get("/user/profile");
-      setUser(res.data);
-    } catch (error) {
-      // Don't call logout() here — the axios interceptor handles 401 refresh.
-      // Only clear auth state if we truly can't recover.
-      if (error.response?.status === 401) {
-        setIsAuthenticated(false);
-        setUser(null);
-      }
-    }
-  };
-
   // Login function
   const login = async (email, password) => {
     const res = await api.post("/auth/login", { email, password });
@@ -36,12 +21,9 @@ export const AuthProvider = ({ children }) => {
     sessionStorage.setItem("accessToken", accessToken);
     sessionStorage.setItem("refreshToken", refreshToken);
 
+    // The effect below loads the profile and opens the socket - exactly once, for a fresh login and
+    // for a page refresh alike (a login used to do both twice).
     setIsAuthenticated(true);
-
-    // Connect socket immediately after login with the fresh token
-    connectSocket(accessToken);
-
-    fetchUser();
   };
 
   // Logout function
@@ -52,7 +34,7 @@ export const AuthProvider = ({ children }) => {
       if (refreshToken) {
         await api.post("/auth/logout", { refreshToken });
       }
-    } catch (e) {
+    } catch {
       // Ignore errors — we're logging out anyway
     }
 
@@ -71,15 +53,36 @@ export const AuthProvider = ({ children }) => {
     setUser(updatedUser);
   };
 
+  // Signed in (fresh login OR page refresh): load the profile and open the socket, once per sign-in.
+  // Signed out (logout, or the session could not be recovered): make sure the socket is closed.
   useEffect(() => {
-    if (isAuthenticated) {
-      fetchUser();
-      // Reconnect socket on page refresh if already authenticated
-      const token = sessionStorage.getItem("accessToken");
-      if (token) {
-        connectSocket(token);
-      }
+    if (!isAuthenticated) {
+      disconnectSocket();
+      return undefined;
     }
+
+    let cancelled = false;
+
+    const loadUser = async () => {
+      try {
+        const res = await api.get("/user/profile");
+        if (!cancelled) setUser(res.data);
+      } catch (error) {
+        // Don't call logout() here - the axios interceptor handles 401 refresh.
+        // Only clear auth state if we truly can't recover.
+        if (!cancelled && error.response?.status === 401) {
+          setIsAuthenticated(false);
+          setUser(null);
+        }
+      }
+    };
+
+    loadUser();
+    connectSocket(); // idempotent; the socket reads the newest access token on every (re)connect
+
+    return () => {
+      cancelled = true;
+    };
   }, [isAuthenticated]);
 
   return (
@@ -98,6 +101,9 @@ export const AuthProvider = ({ children }) => {
 };
 
 // custom hook
+// (kept next to the provider on purpose: it is imported from here in many places; the only cost of
+//  sharing a file is that editing it reloads the page instead of hot-swapping during development)
+// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => {
   return useContext(AuthContext);
 };

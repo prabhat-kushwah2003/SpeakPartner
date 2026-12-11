@@ -1,49 +1,51 @@
 import { useEffect, useState } from "react";
 import { useAuth } from "../auth/AuthContext";
-import socket from "../socket";
+import api from "../api/axios.js";
+import socket from "../socket.js";
+import { EVENTS } from "../socketEvents.js";
 import { getAvatarUrl } from "../utils/avatarUtils.js";
 
 function FindLearners() {
   const [users, setUsers] = useState([]);
   const { user } = useAuth();
 
-  // fetch online users from backend endpoint
-  const fetchOnlineUsers = async () => {
-    try {
-      const res = await fetch(
-        `${import.meta.env.VITE_API_URL}/user/online-users`,
-        {
-          headers: {
-            Authorization: `Bearer ${sessionStorage.getItem("accessToken")}`,
-          },
-        },
-      );
-
-      const data = await res.json();
-      setUsers(data);
-    } catch (error) {
-      console.error("Fetch failed", error);
-    }
-  };
-
   // Fetch on mount + listen for real-time updates
   useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+
+    // fetch online users from backend endpoint
+    // (axios, not fetch: an expired access token is refreshed automatically instead of
+    //  returning an error object that used to crash the page)
+    const fetchOnlineUsers = async () => {
+      try {
+        const res = await api.get("/user/online-users");
+        if (!cancelled) setUsers(Array.isArray(res.data) ? res.data : []);
+      } catch (error) {
+        console.error("Fetch failed", error);
+      }
+    };
+
+    // A burst of presence events (several users connecting at once) causes ONE refetch, not one per event
+    const refetchSoon = () => {
+      clearTimeout(timer);
+      timer = setTimeout(fetchOnlineUsers, 300);
+    };
+
     // Always fetch immediately on mount
     fetchOnlineUsers();
 
-    const handleOnlineUsers = () => {
-      fetchOnlineUsers();
-    };
-
     // Listen for real-time online-users updates
-    socket.on("online-users", handleOnlineUsers);
+    socket.on(EVENTS.ONLINE_USERS, refetchSoon);
 
     // If socket reconnects while this page is open, re-fetch
-    socket.on("connect", handleOnlineUsers);
+    socket.on("connect", refetchSoon);
 
     return () => {
-      socket.off("online-users", handleOnlineUsers);
-      socket.off("connect", handleOnlineUsers);
+      cancelled = true;
+      clearTimeout(timer);
+      socket.off(EVENTS.ONLINE_USERS, refetchSoon);
+      socket.off("connect", refetchSoon);
     };
   }, []);
 

@@ -1,94 +1,87 @@
 import axios from "axios";
 
+const API_URL = import.meta.env.VITE_API_URL;
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL,
+  baseURL: API_URL,
 });
 
-// ─── Request interceptor: attach access token ───
+// attach access token to every request
 api.interceptors.request.use((config) => {
   const token = sessionStorage.getItem("accessToken");
+
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+
   return config;
 });
 
-// ─── Response interceptor: auto-refresh on 401 ───
-let isRefreshing = false;
-let failedQueue = [];
+// Only one refresh request runs at a time. Everything that needs a new access token shares it:
+// REST requests that got a 401 AND the socket (its handshake token expires after 15 minutes too).
+let refreshInFlight = null;
 
-const processQueue = (error, token = null) => {
-  failedQueue.forEach(({ resolve, reject }) => {
-    if (error) {
-      reject(error);
-    } else {
-      resolve(token);
+export const refreshAccessToken = () => {
+  if (!refreshInFlight) {
+    const refreshToken = sessionStorage.getItem("refreshToken");
+
+    if (!refreshToken) {
+      return Promise.reject(new Error("No refresh token"));
     }
-  });
-  failedQueue = [];
+
+    refreshInFlight = axios
+      .post(`${API_URL}/auth/refresh`, { refreshToken })
+      .then((response) => {
+        const newAccessToken = response.data.accessToken;
+        sessionStorage.setItem("accessToken", newAccessToken);
+        return newAccessToken;
+      })
+      .finally(() => {
+        refreshInFlight = null;
+      });
+  }
+
+  return refreshInFlight;
 };
 
+// A refresh that failed because the network is down says nothing about the session itself.
+export const isNetworkFailure = (error) => axios.isAxiosError(error) && !error.response;
+
+// The session cannot be recovered: forget the tokens and go back to the login page.
+export const endSession = () => {
+  sessionStorage.removeItem("accessToken");
+  sessionStorage.removeItem("refreshToken");
+  window.location.href = "/";
+};
+
+// handle expired access token
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config;
 
-    // Only attempt refresh on 401 and not for auth endpoints themselves
     if (
       error.response?.status === 401 &&
+      originalRequest &&
       !originalRequest._retry &&
-      !originalRequest.url.includes("/auth/")
+      !originalRequest.url?.includes("/auth/")
     ) {
       originalRequest._retry = true;
 
-      const refreshToken = sessionStorage.getItem("refreshToken");
-      if (!refreshToken) {
-        // No refresh token — force logout
-        sessionStorage.removeItem("accessToken");
-        sessionStorage.removeItem("refreshToken");
-        window.location.href = "/";
-        return Promise.reject(error);
-      }
-
-      if (isRefreshing) {
-        // Another refresh is in-flight — queue this request
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject });
-        }).then((token) => {
-          originalRequest.headers.Authorization = `Bearer ${token}`;
-          return api(originalRequest);
-        });
-      }
-
-      isRefreshing = true;
-
       try {
-        const res = await axios.post(
-          `${import.meta.env.VITE_API_URL}/auth/refresh`,
-          { refreshToken }
-        );
-
-        const newAccessToken = res.data.accessToken;
-        sessionStorage.setItem("accessToken", newAccessToken);
-
-        processQueue(null, newAccessToken);
-
+        const newAccessToken = await refreshAccessToken();
         originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
         return api(originalRequest);
       } catch (refreshError) {
-        processQueue(refreshError, null);
-        // Refresh failed — session expired
-        sessionStorage.removeItem("accessToken");
-        sessionStorage.removeItem("refreshToken");
-        window.location.href = "/";
+        // offline while refreshing: keep the session, just report the failed request
+        if (isNetworkFailure(refreshError)) return Promise.reject(error);
+        endSession();
         return Promise.reject(refreshError);
-      } finally {
-        isRefreshing = false;
       }
     }
 
     return Promise.reject(error);
-  }
+  },
 );
 
 export default api;

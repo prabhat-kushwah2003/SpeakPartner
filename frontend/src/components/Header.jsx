@@ -1,30 +1,27 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useAuth } from "../auth/AuthContext.jsx";
 import EditProfileModal from "../components/EditProfileModal.jsx";
 import { getAvatarUrl } from "../utils/avatarUtils.js";
+
+// Set current date dynamically
+const formatDate = () => {
+  const date = new Date();
+  const options = {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+  };
+  return date.toLocaleDateString("en-US", options);
+};
 
 function Header() {
   const { user } = useAuth();
 
   // modal state
   const [openModal, setOpenModal] = useState(false);
-  const [currentDate, setCurrentDate] = useState("");
-
-  useEffect(() => {
-    // Set current date dynamically
-    const formatDate = () => {
-      const date = new Date();
-      const options = {
-        weekday: "long",
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      };
-      return date.toLocaleDateString("en-US", options);
-    };
-
-    setCurrentDate(formatDate());
-  }, []);
+  // Current date, formatted once when the header is created
+  const [currentDate] = useState(formatDate);
 
   return (
     <>

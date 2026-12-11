@@ -1,12 +1,13 @@
+import path from "node:path";
 import Verification from "../models/verification.js";
+import { discardUpload } from "../utils/discardUpload.js";
 
 export const uploadVerification = async (req, res) => {
-        // console.log("req.body:",req.body);
-        // console.log("req.file:",req.file);
   try {
-    const { documentType } = req.body;
+    const { documentType } = req.body ?? {};
 
-    if (!req.file || !documentType) {
+    if (!req.file || typeof documentType !== "string" || !documentType) {
+      await discardUpload(req.file);
       return res.status(400).json({
         message: "Document and type required",
       });
@@ -17,6 +18,7 @@ export const uploadVerification = async (req, res) => {
     });
 
     if (existing) {
+      await discardUpload(req.file);
       return res
         .status(409)
         .json({ message: "Verification already submitted" });
@@ -25,7 +27,8 @@ export const uploadVerification = async (req, res) => {
     const verification = await Verification.create({
       userId: req.user.userId,
       documentType,
-      documentPath: req.file.path,
+      // stored relative to the backend folder, e.g. "uploads/ids/<file>" (same shape as before; no server paths in the DB)
+      documentPath: path.posix.join("uploads", "ids", req.file.filename),
     });
 
     return res.status(201).json({
@@ -33,6 +36,14 @@ export const uploadVerification = async (req, res) => {
       status: verification.status,
     });
   } catch (error) {
+    await discardUpload(req.file);
+    if (error?.name === "ValidationError") {
+      return res.status(400).json({ message: Object.values(error.errors)[0]?.message ?? "Invalid input" });
+    }
+    if (error?.code === 11000) {
+      return res.status(409).json({ message: "Verification already submitted" });
+    }
+    console.error("uploadVerification failed:", error);
     return res.status(500).json({
       message: "Server error",
     });

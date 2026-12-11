@@ -4,7 +4,7 @@ import User from "../models/User.js";
 // Create Profile
 export const createProfile = async (req, res) => {
   try {
-    const { country, skillLevel } = req.body;
+    const { country, skillLevel } = req.body ?? {};
 
     const existingProfile = await Profile.findOne({ userId: req.user.userId });
 
@@ -22,13 +22,20 @@ export const createProfile = async (req, res) => {
 
     const profile = await Profile.create({
       userId: req.user.userId,
-      username: req.user.username || "user",
+      username: user.username,
       country,
       skillLevel,
     });
 
     return res.status(201).json(profile);
   } catch (error) {
+    if (error?.code === 11000) {
+      return res.status(409).json({ message: "Profile already exists" });
+    }
+    if (error?.name === "ValidationError") {
+      return res.status(400).json({ message: Object.values(error.errors)[0]?.message ?? "Invalid input" });
+    }
+    console.error("createProfile failed:", error);
     return res.status(500).json({
       message: "Server error",
     });
@@ -52,7 +59,7 @@ export const getMyProfile = async (req, res) => {
 // update profile
 export const updateProfile = async (req, res) => {
   try {
-    const { country, skillLevel } = req.body;
+    const { country, skillLevel } = req.body ?? {};
 
     const profile = await Profile.findOne({ userId: req.user.userId });
 
@@ -67,6 +74,10 @@ export const updateProfile = async (req, res) => {
 
     return res.status(200).json(profile);
   } catch (error) {
+    if (error?.name === "ValidationError") {
+      return res.status(400).json({ message: Object.values(error.errors)[0]?.message ?? "Invalid input" });
+    }
+    console.error("updateProfile failed:", error);
     return res.status(500).json({ message: "server error" });
   }
 };

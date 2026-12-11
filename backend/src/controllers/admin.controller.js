@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Verification from "../models/verification.js";
 
 // get all pending verification
@@ -17,9 +18,12 @@ export const getPendingVerification = async (req, res) => {
 // verified / rejected
 export const reviewVerification = async (req, res) => {
   try {
-    const { status } = req.body;
+    const { status } = req.body ?? {};
     const { userId } = req.params;
-    // console.log("status", status);
+
+    if (!mongoose.isValidObjectId(userId)) {
+      return res.status(400).json({ message: "Invalid user id" });
+    }
 
     if (!["verified", "rejected"].includes(status)) {
       return res.status(400).json({

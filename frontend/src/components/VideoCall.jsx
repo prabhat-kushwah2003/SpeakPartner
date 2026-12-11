@@ -1,227 +1,103 @@
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import socket from "../socket";
-import { useAuth } from "../auth/AuthContext";
 import { Video, VideoOff, Mic, MicOff, PhoneOff } from "lucide-react";
+import CallSession from "../webrtc/CallSession.js";
 
-const VideoCall = ({ sessionId, partnerId }) => {
-  const localRef = useRef();
-  const remoteRef = useRef();
-  const pcRef = useRef();
+// What the user is told when the call ends because of the other side (or the server).
+// "local-hangup" and "displaced" (the call moved to another tab) end silently.
+const END_MESSAGES = {
+  "partner-left": "Your partner has left the call.",
+  "partner-disconnected": "Your partner has left the call.",
+  "partner-no-show": "Your partner could not join the call.",
+  "session-gone": "This call has already ended.",
+};
+
+// All call logic lives in webrtc/CallSession.js; this component only shows it.
+const VideoCall = ({ sessionId }) => {
+  const localRef = useRef(null);
+  const remoteRef = useRef(null);
+  const sessionRef = useRef(null);
   const navigate = useNavigate();
-  const { user } = useAuth();
+  // The effect below must depend on the call only: if `navigate` changed identity it would otherwise
+  // tear the call down and hang up on the partner.
+  const navigateRef = useRef(navigate);
 
-  const [localStream, setLocalStream] = useState(null);
   const [isCameraOn, setIsCameraOn] = useState(true);
   const [isMicOn, setIsMicOn] = useState(true);
   const [callStatus, setCallStatus] = useState("Connecting...");
-
-  // Buffer ICE candidates that arrive before remote description is set
-  const pendingCandidatesRef = useRef([]);
-  const remoteDescSetRef = useRef(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
 
   useEffect(() => {
-    init();
+    navigateRef.current = navigate;
+  }, [navigate]);
+
+  useEffect(() => {
+    const localEl = localRef.current;
+    const remoteEl = remoteRef.current;
+
+    const session = new CallSession({
+      sessionId,
+      handlers: {
+        onStatus: setCallStatus,
+        onLocalStream: (stream) => {
+          localEl.srcObject = stream;
+        },
+        onRemoteStream: (stream) => {
+          if (remoteEl.srcObject !== stream) remoteEl.srcObject = stream;
+          // Browsers may refuse to start sound without a click (for example right after a page refresh):
+          // start the picture muted, and let the next click turn the sound on.
+          remoteEl.play?.().catch(() => {
+            remoteEl.muted = true;
+            remoteEl.play().catch(() => {});
+            setAudioBlocked(true);
+          });
+        },
+        onMediaState: ({ camera, mic }) => {
+          setIsCameraOn(camera);
+          setIsMicOn(mic);
+        },
+        onEnded: (reason) => {
+          const message = END_MESSAGES[reason];
+          if (message) alert(message);
+          navigateRef.current("/dashboard");
+        },
+        onMediaError: (message) => {
+          console.error("Permission denied:", message);
+          alert(message);
+          navigateRef.current("/dashboard");
+        },
+      },
+    });
+
+    sessionRef.current = session;
+    session.start();
 
     return () => {
-      socket.off("call-offer");
-      socket.off("call-answer");
-      socket.off("ice-candidate");
-      socket.off("end-call");
-      cleanup();
+      // stops camera + microphone, closes the peer connection, removes this call's socket listeners
+      // and (if the call page is simply left) tells the partner
+      session.dispose();
+      sessionRef.current = null;
+      localEl.srcObject = null;
+      remoteEl.srcObject = null;
     };
-  }, []);
+  }, [sessionId]);
 
-  const init = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: true,
-      });
-
-      setLocalStream(stream);
-      if (localRef.current) {
-        localRef.current.srcObject = stream;
+  useEffect(() => {
+    if (!audioBlocked) return undefined;
+    const unmute = () => {
+      if (remoteRef.current) {
+        remoteRef.current.muted = false;
+        remoteRef.current.play().catch(() => {});
       }
+      setAudioBlocked(false);
+    };
+    document.addEventListener("click", unmute, { once: true });
+    return () => document.removeEventListener("click", unmute);
+  }, [audioBlocked]);
 
-      const pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: "stun:stun.l.google.com:19302" },
-          { urls: "stun:stun1.l.google.com:19302" },
-        ],
-      });
-
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
-
-      pc.ontrack = (e) => {
-        if (remoteRef.current) {
-          remoteRef.current.srcObject = e.streams[0];
-        }
-        setCallStatus("Connected");
-      };
-
-      pc.onicecandidate = (e) => {
-        if (e.candidate) {
-          socket.emit("ice-candidate", {
-            sessionId,
-            candidate: e.candidate,
-            to: partnerId,
-          });
-        }
-      };
-
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "connected") {
-          setCallStatus("Connected");
-        } else if (
-          pc.connectionState === "disconnected" ||
-          pc.connectionState === "failed"
-        ) {
-          setCallStatus("Disconnected");
-        }
-      };
-
-      // Assign pc BEFORE registering socket handlers so handlers never see null
-      pcRef.current = pc;
-
-      // === Register socket handlers here, AFTER pcRef is assigned ===
-
-      socket.on("call-offer", async ({ offer, from }) => {
-        if (!pcRef.current) return;
-        try {
-          await pcRef.current.setRemoteDescription(
-            new RTCSessionDescription(offer)
-          );
-          remoteDescSetRef.current = true;
-
-          // Flush any buffered ICE candidates
-          for (const candidate of pendingCandidatesRef.current) {
-            try {
-              await pcRef.current.addIceCandidate(
-                new RTCIceCandidate(candidate)
-              );
-            } catch (err) {
-              console.error("Error adding buffered ICE candidate:", err);
-            }
-          }
-          pendingCandidatesRef.current = [];
-
-          const answer = await pcRef.current.createAnswer();
-          await pcRef.current.setLocalDescription(answer);
-
-          socket.emit("call-answer", {
-            sessionId,
-            answer,
-            to: from,
-          });
-        } catch (error) {
-          console.error("Error handling offer:", error);
-        }
-      });
-
-      socket.on("call-answer", async ({ answer }) => {
-        if (!pcRef.current) return;
-        try {
-          await pcRef.current.setRemoteDescription(
-            new RTCSessionDescription(answer)
-          );
-          remoteDescSetRef.current = true;
-
-          // Flush any buffered ICE candidates
-          for (const candidate of pendingCandidatesRef.current) {
-            try {
-              await pcRef.current.addIceCandidate(
-                new RTCIceCandidate(candidate)
-              );
-            } catch (err) {
-              console.error("Error adding buffered ICE candidate:", err);
-            }
-          }
-          pendingCandidatesRef.current = [];
-        } catch (error) {
-          console.error("Error handling answer:", error);
-        }
-      });
-
-      socket.on("ice-candidate", async ({ candidate }) => {
-        if (!pcRef.current || !candidate) return;
-        try {
-          if (remoteDescSetRef.current) {
-            await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
-          } else {
-            // Remote description not yet set — buffer the candidate
-            pendingCandidatesRef.current.push(candidate);
-          }
-        } catch (error) {
-          console.error("Error adding ICE candidate:", error);
-        }
-      });
-
-      socket.on("end-call", handlePartnerDisconnect);
-
-      // Initiate the call: the user with the lexicographically smaller ID sends the offer
-      if (user?._id < partnerId) {
-        await startCall();
-      }
-    } catch (error) {
-      console.error("Permission denied:", error);
-      alert(
-        "Camera/Microphone access denied. Please enable permissions and try again."
-      );
-      navigate("/dashboard");
-    }
-  };
-
-  const startCall = async () => {
-    try {
-      const offer = await pcRef.current.createOffer();
-      await pcRef.current.setLocalDescription(offer);
-
-      socket.emit("call-offer", {
-        sessionId,
-        offer,
-        to: partnerId,
-      });
-    } catch (error) {
-      console.error("Error starting call:", error);
-    }
-  };
-
-  const toggleCamera = () => {
-    const videoTrack = localStream?.getVideoTracks()[0];
-    if (videoTrack) {
-      videoTrack.enabled = !videoTrack.enabled;
-      setIsCameraOn(videoTrack.enabled);
-    }
-  };
-
-  const toggleMic = () => {
-    const audioTrack = localStream?.getAudioTracks()[0];
-    if (audioTrack) {
-      audioTrack.enabled = !audioTrack.enabled;
-      setIsMicOn(audioTrack.enabled);
-    }
-  };
-
-  const endCall = () => {
-    socket.emit("call-end", { sessionId, to: partnerId });
-    cleanup();
-    navigate("/dashboard");
-  };
-
-  const handlePartnerDisconnect = () => {
-    alert("Your partner has left the call.");
-    cleanup();
-    navigate("/dashboard");
-  };
-
-  const cleanup = () => {
-    localStream?.getTracks().forEach((track) => track.stop());
-    pcRef.current?.close();
-    pcRef.current = null;
-    remoteDescSetRef.current = false;
-    pendingCandidatesRef.current = [];
-  };
+  const toggleCamera = () => sessionRef.current?.toggleCamera();
+  const toggleMic = () => sessionRef.current?.toggleMic();
+  const endCall = () => sessionRef.current?.endCall();
 
   return (
     <div className="min-h-screen bg-gray-100 p-6">
@@ -229,7 +105,9 @@ const VideoCall = ({ sessionId, partnerId }) => {
         {/* Header */}
         <div className="bg-white rounded-2xl shadow-sm border p-4 mb-4 flex justify-between items-center">
           <h2 className="text-xl font-bold text-gray-800">Video Call</h2>
-          <span className="text-sm text-gray-500">{callStatus}</span>
+          <span className="text-sm text-gray-500">
+            {audioBlocked ? "Click anywhere to hear your partner" : callStatus}
+          </span>
         </div>
 
         {/* Video Container */}
